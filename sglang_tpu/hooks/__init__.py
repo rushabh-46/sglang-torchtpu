@@ -108,6 +108,11 @@ from sglang_tpu.hooks.pp_output_copy import (
     send_copied_outputs,
     send_copied_prefill_outputs,
 )
+from sglang_tpu.hooks.profiler_options import (
+    init_tpu_profile_options,
+    start_tpu_profile_with_options,
+    stash_profiler_kwargs,
+)
 from sglang_tpu.hooks.qsa_dense import hook_specs as qsa_dense_hooks
 from sglang_tpu.hooks.qwen4_ngram_shift import hook_specs as qwen4_ngram_shift_hooks
 from sglang_tpu.hooks.qwen4_ple_batch import hook_specs as qwen4_ple_batch_hooks
@@ -522,6 +527,21 @@ HOOKS: list[tuple] = [
     (
         "sglang.srt.managers.row_select.concat_rows",
         concat_merged_rows,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.managers.scheduler_components.profiler_manager.SchedulerProfilerManager._profile",
+        stash_profiler_kwargs,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.managers.scheduler_components.profiler_manager.SchedulerProfilerManager._init_profile",
+        init_tpu_profile_options,
+        HookType.AROUND,
+    ),
+    (
+        "sglang.srt.managers.scheduler_components.profiler_manager.SchedulerProfilerManager._start_profile",
+        start_tpu_profile_with_options,
         HookType.AROUND,
     ),
 ]
