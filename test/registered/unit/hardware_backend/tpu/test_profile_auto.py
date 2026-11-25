@@ -5,11 +5,14 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=5, suite="base-a-test-cpu")
 
 import contextlib
+import json
 import tempfile
 import types
 import unittest
 from pathlib import Path
 from unittest.mock import patch
+
+import torch
 
 from sglang.test.test_utils import maybe_stub_sgl_kernel
 
@@ -263,6 +266,68 @@ class TestCompletion(_ProfileAutoTestCase):
         self._run_stage(mgr, ForwardMode.DECODE)
 
         self.assertEqual(_markers(self.tmp), [])
+
+
+class TestBatchStatsJsonl(_ProfileAutoTestCase):
+    def test_auto_profile_writes_matching_jsonl_and_batch_id(self):
+        from sglang_tpu import profile_batch_stats
+
+        forward_ct = [10]
+        with (
+            tpu_envs.SGLANG_TPU_ENABLE_PROFILE_AUTO.override(True),
+            tpu_envs.SGLANG_TPU_PROFILE_AUTO_STEPS.override(2),
+            get_disagg().override(disaggregation_mode="decode"),
+        ):
+            mgr = SchedulerProfilerManager(get_forward_ct=lambda: forward_ct[0])
+
+            def _fake_start(stage=None):
+                mgr.profile_in_progress = True
+
+            self.enterContext(
+                patch.object(mgr, "_start_profile", side_effect=_fake_start)
+            )
+
+            def _step(kv_lens):
+                forward_ct[0] += 1
+                batch = types.SimpleNamespace(
+                    forward_mode=ForwardMode.DECODE,
+                    batch_size=len(kv_lens),
+                    seq_lens_cpu=torch.tensor(kv_lens),
+                    spec_info=None,
+                )
+                mgr._profile_batch_predicate(batch)
+
+            # Step 1 opens decode capture (forward_ct 11) -> JSONL line 1 + batch_id=11.
+            _step([16, 32])
+            self.assertTrue(mgr.profile_in_progress)
+            self.assertEqual(profile_batch_stats.consume_active_batch_id(), 11)
+
+            # Step 2 is step 2/2 of decode capture (forward_ct 12) -> JSONL line 2 + batch_id=12.
+            _step([17, 33])
+            self.assertTrue(mgr.profile_in_progress)
+            self.assertEqual(profile_batch_stats.consume_active_batch_id(), 12)
+
+            # Step 3 closes capture (forward_ct 13) -> no extra JSONL line, active batch_id cleared.
+            _step([18, 34])
+            self.assertFalse(mgr.profile_in_progress)
+            self.assertIsNone(profile_batch_stats.consume_active_batch_id())
+
+        from sglang_tpu.profile_metadata import clean_req_id
+
+        stats_path = (
+            Path(self.tmp)
+            / f"batch_composition_stats_{clean_req_id(mgr.profile_id)}_decode_TP-0.json"
+        )
+        self.assertTrue(stats_path.exists())
+        rows = [
+            json.loads(line)
+            for line in stats_path.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(rows), 2)
+        self.assertEqual([r["batch_id"] for r in rows], [11, 12])
+        self.assertEqual([r["min_kv_len"] for r in rows], [16, 17])
+        self.assertEqual([r["phase"] for r in rows], ["DECODE_ONLY", "DECODE_ONLY"])
 
 
 class TestInstall(CustomTestCase):
