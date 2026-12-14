@@ -18,19 +18,65 @@ from __future__ import annotations
 import abc
 from contextlib import nullcontext
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, ContextManager, Dict, Mapping, Optional, Tuple
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    ContextManager,
+    Dict,
+    Mapping,
+    Optional,
+    Protocol,
+    Tuple,
+)
 
 import torch
 
 from sglang.srt.mem_cache.kv.alloc.demand import KVDemand
 
 if TYPE_CHECKING:
+    from sglang.srt.managers.utils import GenerationBatchResult
     from sglang.srt.mem_cache.kv.alloc.forward_steps import ForwardSteps
     from sglang.srt.mem_cache.kv.alloc.id_space import IdSpace
     from sglang.srt.mem_cache.kv.state_storage import StateStorage
     from sglang.srt.mem_cache.kv.storage import KVStorage
     from sglang.srt.mem_cache.memory_pool import KVCache
-    from sglang_tpu.kv_free_fence import KVFreeFence
+
+
+class KVFreeFence(Protocol):
+    """Holds freed KV pages back while a forward still in flight may write them.
+
+    A platform creates one through ``SchedulerExtension.create_kv_free_fence``
+    and attaches it to its allocators. The scheduler drives it per forward; the
+    allocator scopes allocations and frees with it.
+    """
+
+    def on_batch_formed(self) -> None:
+        """The next batch's requests are fixed."""
+        ...
+
+    def on_forward_launched(self, result: GenerationBatchResult) -> None:
+        """The formed batch's result is queued for deferred processing."""
+        ...
+
+    def on_forward_done(self, result: GenerationBatchResult) -> None:
+        """``result`` is processed; its ``copy_done`` covers its KV writes."""
+        ...
+
+    def retire_completed(self) -> None:
+        """Retire launched forwards whose ``copy_done`` has completed, without
+        blocking (pipeline parallelism)."""
+        ...
+
+    def forward_write_target(self) -> ContextManager[None]:
+        """Scope allocations whose pages only forwards write."""
+        ...
+
+    def freeing_values_written_before(
+        self, write_horizon: float | None
+    ) -> ContextManager[None]:
+        """Scope frees of values no forward formed after ``write_horizon``
+        writes."""
+        ...
 
 
 class BaseTokenToKVPoolAllocator(abc.ABC):
