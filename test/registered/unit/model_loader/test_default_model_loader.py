@@ -10,6 +10,7 @@ import torch
 
 import sglang.srt.model_loader.loader as loader_mod
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
+from sglang.srt.layers.quantization.base_config import QuantizeMethodBase
 from sglang.srt.model_loader.loader import DefaultModelLoader, ModelOptModelLoader
 from sglang.test.ci.ci_register import register_cpu_ci
 from sglang.test.test_utils import CustomTestCase
@@ -44,6 +45,41 @@ class TestDefaultModelLoader(CustomTestCase):
             )
 
         self.assertEqual(events, ["load", "postprocess"])
+
+    def test_restore_drains_after_each_module(self):
+        """Each module's restore must be drained before the next module restores."""
+        events = []
+        modules = []
+        for name in ("layer0", "layer1"):
+            module = torch.nn.Module()
+            module.quant_method = Mock(spec=QuantizeMethodBase)
+            module.quant_method.restore_weights_before_loading.side_effect = (
+                lambda _, name=name: events.append(("restore", name))
+            )
+            modules.append((name, module))
+        model = Mock()
+        model.named_modules.return_value = modules
+
+        with (
+            patch.object(
+                loader_mod,
+                "device_loading_context",
+                side_effect=lambda *_: nullcontext(),
+            ),
+            patch.object(
+                loader_mod,
+                "_drain_device_transients_after_module_load",
+                side_effect=lambda: events.append("drain"),
+            ),
+        ):
+            DefaultModelLoader.restore_weights_before_loading(
+                model, torch.device("cpu")
+            )
+
+        self.assertEqual(
+            events,
+            [("restore", "layer0"), "drain", ("restore", "layer1"), "drain"],
+        )
 
     def test_mistral_honors_index_opt_out(self):
         """safetensors_index_file=None must skip the consolidated index too."""

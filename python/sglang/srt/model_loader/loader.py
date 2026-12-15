@@ -150,14 +150,14 @@ _is_tpu = is_tpu()
 
 def _drain_device_transients_after_module_load() -> None:
     """Flush any deferred device copy/free work after a module's
-    ``process_weights_after_loading``.
+    ``process_weights_after_loading`` or ``restore_weights_before_loading``.
 
     Some accelerator backends execute device copies and frees lazily, so the
-    transient buffers created during weight post-processing -- e.g. the FP8
-    block->channelwise float32 dequant in ``prepare_tpu_fp8_moe_weights`` and
-    the dense FP8 linear conversion -- otherwise accumulate across modules and
-    can spike device memory to OOM. Synchronizing per module frees each
-    module's transients before the next.
+    transient buffers created per module -- e.g. the FP8 block->channelwise
+    float32 dequant in ``prepare_tpu_fp8_moe_weights``, the dense FP8 linear
+    conversion, or a restore's re-laid-out experts -- otherwise accumulate
+    across modules and can spike device memory to OOM. Synchronizing per
+    module frees each module's transients before the next.
 
     Only backends with this deferred-execution behavior need it (currently
     torch_tpu; no-op elsewhere). Mirrors the load-stream drain in #105, which
@@ -1196,6 +1196,8 @@ class DefaultModelLoader(BaseModelLoader):
             if isinstance(quant_method, QuantizeMethodBase):
                 with device_loading_context(module, target_device):
                     quant_method.restore_weights_before_loading(module)
+                # Lazy backends otherwise hold every module's restored copies at once.
+                _drain_device_transients_after_module_load()
 
 
 class LayeredModelLoader(DefaultModelLoader):
