@@ -334,6 +334,69 @@ class TestFp8HeadTopK(CustomTestCase):
         np.testing.assert_array_equal(got_ids, ref_ids)
         np.testing.assert_allclose(got_vals, ref_vals, rtol=1e-6, atol=1e-6)
 
+    def test_nan_and_all_neg_inf_rows_clamp_to_valid_token_range(self):
+        """NaN or all -inf rows must never emit OOB sentinel vocab_size."""
+        from sglang_tpu.kernels.fp8_head_topk import (
+            _strict_topk_select,
+            fp8_head_topk,
+        )
+
+        vocab_size = 202048
+        k = 16
+        m_pad = 8
+        n_cand = 128
+        cand_v = np.full((m_pad, n_cand), -np.inf, dtype=np.float32)
+        cand_i = np.full((m_pad, n_cand), vocab_size, dtype=np.int32)
+        # Row 0: all NaN with valid IDs; Row 1: all -inf with sentinel IDs;
+        # Row 2: mix of NaN and -inf; Row 3: finite values.
+        cand_v[0, : 8 * k] = np.nan
+        cand_i[0, : 8 * k] = np.arange(8 * k, dtype=np.int32)
+        cand_v[2, :k] = np.nan
+        cand_v[3, :32] = np.linspace(-2.0, 5.0, 32, dtype=np.float32)
+        cand_i[3, :32] = np.arange(500, 532, dtype=np.int32)
+
+        _, got_i = _strict_topk_select(
+            jnp.asarray(cand_v),
+            jnp.asarray(cand_i),
+            k=k,
+            vocab_size=vocab_size,
+        )
+        got_i_np = np.asarray(got_i)[:, :k]
+        self.assertTrue(np.all(got_i_np >= 0))
+        self.assertTrue(np.all(got_i_np < vocab_size))
+        ref_i3, _ = _numpy_exact_topk(
+            cand_v[3:4, :32], cand_i[3:4, :32], k
+        )
+        np.testing.assert_array_equal(got_i_np[3:4], ref_i3)
+
+        # Also exercise the full interpret kernel path with NaN + valid rows.
+        rng = np.random.default_rng(19)
+        small_vocab = 400
+        vp = 512
+        hidden = 128
+        w_fp8 = jnp.asarray(
+            rng.normal(0.0, 0.5, size=(hidden, vp)), dtype=jnp.float8_e4m3fn
+        )
+        scale_np = rng.uniform(0.01, 0.05, size=(1, vp)).astype(np.float32)
+        scale_np[:, small_vocab:] = 0.0
+        x_np = rng.normal(0.0, 0.3, size=(4, hidden)).astype(np.float32)
+        x_np[0, :] = np.nan
+        k3_ids, _ = fp8_head_topk(
+            jnp.asarray(x_np, dtype=jnp.bfloat16),
+            w_fp8,
+            jnp.asarray(scale_np),
+            k=k,
+            vocab_size=small_vocab,
+            shard_vocab_size=small_vocab,
+            tp=1,
+            num_prefetch=1,
+            ring_slots=2,
+            interpret=True,
+        )
+        k3_ids_np = np.asarray(k3_ids)
+        self.assertTrue(np.all(k3_ids_np >= 0))
+        self.assertTrue(np.all(k3_ids_np < small_vocab))
+
 
 if __name__ == "__main__":
     unittest.main()
