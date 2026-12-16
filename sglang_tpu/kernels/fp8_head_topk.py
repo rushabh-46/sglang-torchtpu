@@ -604,7 +604,8 @@ def _strict_topk_select(
         for q in range(1, n_q):
             imin = jnp.minimum(imin, jnp.where(cur_v_qs[q] == best_v, i_qs[q], big_id))
         best_id = jnp.min(imin, axis=1, keepdims=True)
-        write_id = jnp.minimum(best_id, jnp.int32(vocab_size))
+        # Never emit out-of-range sentinel vocab_size if a row is NaN or all -inf.
+        write_id = jnp.where(best_id < jnp.int32(vocab_size), best_id, jnp.int32(0))
         is_j = lane_128 == jnp.asarray(j, dtype=jnp.int32)
         out_v = jnp.where(is_j, best_v, out_v)
         out_i = jnp.where(is_j, write_id, out_i)
@@ -856,12 +857,13 @@ def fp8_head_topk_body(
     )
 
     if tp == 1:
+        safe_i = jnp.where(local_i < jnp.int32(vocab_size), local_i, jnp.int32(0))
         out_v_128 = _apply_unary_transform(
             local_v,
             output_multiplier=output_multiplier,
             final_logit_softcapping=final_logit_softcapping,
         )
-        return local_i[:m_orig, :k], out_v_128[:m_orig, :k]
+        return safe_i[:m_orig, :k], out_v_128[:m_orig, :k]
 
     assert coll is not None, "Coll instance is required when tp > 1"
     lv_u32 = jax.lax.bitcast_convert_type(local_v, jnp.uint32)
